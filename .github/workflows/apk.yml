@@ -41,8 +41,8 @@ jobs:
               applicationId "com.saverly.app"
               minSdk 29
               targetSdk 34
-              versionCode 1
-              versionName "1.0"
+              versionCode 2
+              versionName "2.0"
             }
           }
           dependencies { implementation "androidx.webkit:webkit:1.12.1" }
@@ -50,6 +50,7 @@ jobs:
           cat > android/app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
             <application android:label="Saverly" android:icon="@drawable/ic"
                 android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
               <activity android:name=".MainActivity" android:exported="true"
@@ -146,6 +147,29 @@ jobs:
               @JavascriptInterface public void copy(String t) {
                 ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Saverly", t));
               }
+              @JavascriptInterface public void share(String t) {
+                Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t);
+                startActivity(Intent.createChooser(i, "Bagikan"));
+              }
+              @JavascriptInterface public boolean saveData(String base64, String name) {
+                Uri item = null;
+                try {
+                  byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Saverly");
+                  item = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                  try (OutputStream out = getContentResolver().openOutputStream(item)) { out.write(data); }
+                  return true;
+                } catch (Exception e) {
+                  if (item != null) getContentResolver().delete(item, null, null);
+                  return false;
+                }
+              }
+              @JavascriptInterface public void page(String url, String id) {
+                new Thread(() -> fetchPin(url, id)).start();
+              }
               @JavascriptInterface public void download(String url, String name) {
                 if (busy) return;
                 busy = true;
@@ -153,12 +177,47 @@ jobs:
               }
             }
 
+            private static boolean isPinterest(String host) {
+              return host.equals("pin.it") || host.matches("([a-z0-9-]+\\.)*pinterest\\.[a-z]{2,3}(\\.[a-z]{2})?");
+            }
+
+            private void fetchPin(String url, String id) {
+              String html = "";
+              try {
+                URL next = new URL(url);
+                for (int hop = 0; hop < 6; hop++) {
+                  if (!next.getProtocol().equals("https") || !isPinterest(next.getHost())) break;
+                  HttpURLConnection c = (HttpURLConnection) next.openConnection();
+                  c.setInstanceFollowRedirects(false);
+                  c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130 Safari/537.36");
+                  c.setConnectTimeout(20000);
+                  c.setReadTimeout(30000);
+                  int code = c.getResponseCode();
+                  if (code >= 300 && code < 400) {
+                    next = new URL(next, c.getHeaderField("Location"));
+                    continue;
+                  }
+                  if (code == 200) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[65536];
+                    int n;
+                    try (InputStream in = c.getInputStream()) {
+                      while ((n = in.read(buf)) != -1 && out.size() < 4000000) out.write(buf, 0, n);
+                    }
+                    html = out.toString("UTF-8");
+                  }
+                  break;
+                }
+              } catch (Exception ignored) { }
+              js("halamanSelesai(" + JSONObject.quote(id) + "," + JSONObject.quote(html) + ")");
+            }
+
             private void save(String url, String name) {
               Uri item = null;
               HttpURLConnection c = null;
               try {
                 c = (HttpURLConnection) new URL(url).openConnection();
-                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Saverly/1.0");
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Saverly/2.0");
                 c.setConnectTimeout(20000);
                 c.setReadTimeout(30000);
                 if (c.getResponseCode() >= 400) throw new IOException("server " + c.getResponseCode());
@@ -203,6 +262,23 @@ jobs:
               } catch (Exception e) {
                 if (item != null) getContentResolver().delete(item, null, null);
                 js("dlSelesai(false," + JSONObject.quote("Gagal: " + e.getMessage()) + ")");
+              } finally {
+                if (c != null) c.disconnect();
+                busy = false;
+              }
+            }
+
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+          }
+          EOF
+      - name: Build APK
+        run: gradle -p android assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Saverly-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apkdlSelesai(false," + JSONObject.quote("Gagal: " + e.getMessage()) + ")");
               } finally {
                 if (c != null) c.disconnect();
                 busy = false;
