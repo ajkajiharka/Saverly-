@@ -1,1 +1,222 @@
+name: Buat APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Siapkan proyek Android
+        run: |
+          set -e
+          mkdir -p android/app/src/main/java/com/saverly/app android/app/src/main/res/drawable android/app/src/main/assets
+          unzip -o my-app.zip -d android/app/src/main/assets
+          cp android/app/src/main/assets/images/icon-512.png android/app/src/main/res/drawable/ic.png
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Saverly"
+          include ":app"
+          EOF
+          cat > android/gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+          cat > android/build.gradle <<'EOF'
+          plugins { id "com.android.application" version "8.7.3" apply false }
+          EOF
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id "com.android.application" }
+          android {
+            namespace "com.saverly.app"
+            compileSdk 35
+            defaultConfig {
+              applicationId "com.saverly.app"
+              minSdk 29
+              targetSdk 34
+              versionCode 1
+              versionName "1.0"
+            }
+          }
+          dependencies { implementation "androidx.webkit:webkit:1.12.1" }
+          EOF
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Saverly" android:icon="@drawable/ic"
+                android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > android/app/src/main/java/com/saverly/app/MainActivity.java <<'EOF'
+          package com.saverly.app;
 
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.View;
+          import android.webkit.*;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.*;
+          import java.net.*;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+            private static final String HOME = "appassets.androidplatform.net";
+            private WebView web;
+            private ValueCallback<Uri[]> picker;
+            private volatile boolean busy;
+
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              web = new WebView(this);
+              web.setBackgroundColor(0xFF000000);
+              setContentView(web);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setMediaPlaybackRequiresUserGesture(false);
+              final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                  .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return loader.shouldInterceptRequest(r.getUrl());
+                }
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  if (HOME.equals(r.getUrl().getHost())) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception ignored) { }
+                  return true;
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (picker != null) picker.onReceiveValue(null);
+                  picker = cb;
+                  try { startActivityForResult(p.createIntent(), 1); }
+                  catch (Exception e) { picker = null; return false; }
+                  return true;
+                }
+              });
+              web.addJavascriptInterface(new Bridge(), "Android");
+              web.loadUrl("https://" + HOME + "/assets/index.html");
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (req == 1 && picker != null) {
+                picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                picker = null;
+              }
+            }
+
+            @Override public void onWindowFocusChanged(boolean focus) {
+              super.onWindowFocusChanged(focus);
+              if (focus) getWindow().getDecorView().setSystemUiVisibility(
+                  View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            }
+
+            private void js(final String code) {
+              runOnUiThread(() -> web.evaluateJavascript(code, null));
+            }
+
+            private class Bridge {
+              @JavascriptInterface public String paste() {
+                ClipData c = ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).getPrimaryClip();
+                if (c == null || c.getItemCount() == 0) return "";
+                CharSequence t = c.getItemAt(0).coerceToText(MainActivity.this);
+                return t == null ? "" : t.toString();
+              }
+              @JavascriptInterface public void copy(String t) {
+                ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Saverly", t));
+              }
+              @JavascriptInterface public void download(String url, String name) {
+                if (busy) return;
+                busy = true;
+                new Thread(() -> save(url, name)).start();
+              }
+            }
+
+            private void save(String url, String name) {
+              Uri item = null;
+              HttpURLConnection c = null;
+              try {
+                c = (HttpURLConnection) new URL(url).openConnection();
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Saverly/1.0");
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(30000);
+                if (c.getResponseCode() >= 400) throw new IOException("server " + c.getResponseCode());
+                String type = String.valueOf(c.getContentType()).split(";")[0].trim();
+                if (type.startsWith("text/") || type.equals("application/json")) throw new IOException("link bukan file media");
+                Uri place;
+                String folder;
+                if (name.endsWith(".mp3")) {
+                  place = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI; folder = "Music/Saverly"; type = "audio/mpeg";
+                } else if (type.startsWith("image/")) {
+                  place = MediaStore.Images.Media.EXTERNAL_CONTENT_URI; folder = "Pictures/Saverly";
+                  name = name.replace(".mp4", type.equals("image/png") ? ".png" : ".jpg");
+                } else {
+                  place = MediaStore.Video.Media.EXTERNAL_CONTENT_URI; folder = "Movies/Saverly"; type = "video/mp4";
+                }
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, type);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                item = getContentResolver().insert(place, v);
+                long total = c.getContentLengthLong(), got = 0, last = 0, at = SystemClock.elapsedRealtime();
+                try (InputStream in = c.getInputStream(); OutputStream out = getContentResolver().openOutputStream(item)) {
+                  byte[] buf = new byte[65536];
+                  int n;
+                  while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    got += n;
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - at >= 400) {
+                      js("dlProgres(" + got + "," + total + "," + ((got - last) * 1000 / (now - at)) + ")");
+                      last = got;
+                      at = now;
+                    }
+                  }
+                }
+                if (got == 0 || (total > 0 && got < total)) throw new IOException("unduhan terputus");
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(item, done, null, null);
+                js("dlSelesai(true," + JSONObject.quote("Tersimpan di " + folder) + ")");
+              } catch (Exception e) {
+                if (item != null) getContentResolver().delete(item, null, null);
+                js("dlSelesai(false," + JSONObject.quote("Gagal: " + e.getMessage()) + ")");
+              } finally {
+                if (c != null) c.disconnect();
+                busy = false;
+              }
+            }
+
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+          }
+          EOF
+      - name: Build APK
+        run: gradle -p android assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Saverly-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
